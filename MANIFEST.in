@@ -1,0 +1,1 @@
+include tests/real_gpu_dynamic.py
