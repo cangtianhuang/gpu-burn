@@ -10,9 +10,13 @@ import math
 import multiprocessing as mp
 import os
 from pathlib import Path
+import re
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, TextIO
 
@@ -27,19 +31,42 @@ DEFAULT_RESUME_PERCENT = 2.0
 DEFAULT_IDLE_MINUTES = 5.0
 DEFAULT_POLL_INTERVAL = 1.0
 NVIDIA_SMI = os.environ.get("GPU_BURN_NVIDIA_SMI", "nvidia-smi")
+DEFAULT_MPIRUN = os.environ.get("GPU_BURN_MPIRUN", "mpirun")
+TRAINING_PATTERN_ENV = "GPU_BURN_TRAINING_PATTERNS"
+DEFAULT_TRAINING_PATTERNS = ("ernie5/pretrain.py", "paddle.distributed.launch")
+TRAINING_CHECK_INTERVAL = 30.0
+MPI_RANK_VARIABLES = ("OMPI_COMM_WORLD_RANK", "PMIX_RANK", "PMI_RANK")
+NODE_WORKER_ENV = "GPU_BURN_NODE_WORKER"
+NODE_LINE_PREFIX = "GPU_BURN_NODE"
+MPI_OUTPUT_TAG = re.compile(r"^.*\[1,\d+\]<std(?:out|err)>:")
+ENDPOINT_VARIABLES = (
+    "GPUTRAINER_ENDPOINTS",
+    "PADDLE_TRAINER_ENDPOINTS",
+    "TRAINER_INSTANCES",
+    "PADDLE_TRAINERS",
+)
 SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
 
 class Spinner:
-    def __init__(self, message: str, stream: TextIO = sys.stdout) -> None:
+    def __init__(
+        self, message: str, stream: TextIO = sys.stdout, enabled: bool = True
+    ) -> None:
         self.message = message
         self.stream = stream
         self.frame = 0
         self.active = False
+        self.enabled = enabled
         disabled = os.environ.get("GPU_BURN_NO_SPINNER", "").lower()
-        self.animated = bool(stream.isatty()) and disabled not in {"1", "true", "yes"}
+        self.animated = (
+            enabled
+            and bool(stream.isatty())
+            and disabled not in {"1", "true", "yes"}
+        )
 
     def start(self) -> None:
+        if not self.enabled:
+            return
         self.active = True
         if self.animated:
             self.stream.write("\x1b[?25l")
@@ -118,6 +145,84 @@ def paths() -> dict[str, Path]:
         "control_lock": directory / "control.lock",
         "log": directory / "gpu-burn.log",
     }
+
+
+@dataclass(frozen=True)
+class NodeIdentity:
+    rank: int
+    ip: str
+
+    @property
+    def tag(self) -> str:
+        return f"rank={self.rank} ip={self.ip}"
+
+
+def command_output(command: list[str], timeout: float = 5.0) -> str:
+    try:
+        result = subprocess.run(
+            command, check=False, capture_output=True, text=True, timeout=timeout
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return ""
+    return result.stdout if result.returncode == 0 else ""
+
+
+def local_ip_addresses() -> list[str]:
+    addresses: list[str] = []
+    for command in (["hostname", "-I"], ["hostname", "-i"]):
+        addresses.extend(command_output(command).split())
+    for line in command_output(["ip", "-o", "-4", "addr", "show"]).splitlines():
+        fields = line.split()
+        if len(fields) > 3:
+            addresses.append(fields[3].split("/")[0])
+    unique: list[str] = []
+    for address in addresses:
+        if address and address not in unique:
+            unique.append(address)
+    return unique
+
+
+def endpoint_ip_list() -> list[str]:
+    """Node IPs of this job, in rank order, from the first populated env list."""
+    for name in ENDPOINT_VARIABLES:
+        value = os.environ.get(name, "")
+        addresses: list[str] = []
+        for part in value.split(","):
+            address = part.split(":")[0].strip()
+            if address and address not in addresses:
+                addresses.append(address)
+        if addresses:
+            return addresses
+    return []
+
+
+def node_identity() -> NodeIdentity:
+    """Identify this node by its IP position in the job endpoint list.
+
+    The rank falls back to OMPI_COMM_WORLD_RANK / POD_INDEX when the local IP
+    is absent from the endpoint list, which happens after a node is replaced.
+    """
+    addresses = local_ip_addresses()
+    known = endpoint_ip_list()
+    ip = next((address for address in addresses if address in known), "")
+    if ip:
+        return NodeIdentity(known.index(ip), ip)
+    if addresses:
+        ip = addresses[0]
+    else:
+        fallback = command_output(["hostname", "-i"]).split()
+        ip = fallback[0] if fallback else "unknown"
+    rank_text = (
+        os.environ.get("OMPI_COMM_WORLD_RANK")
+        or os.environ.get("PMIX_RANK")
+        or os.environ.get("POD_INDEX")
+        or "0"
+    )
+    try:
+        rank = int(rank_text)
+    except ValueError:
+        rank = 0
+    return NodeIdentity(rank, ip)
 
 
 def proc_start_time(pid: int) -> int | None:
@@ -467,6 +572,82 @@ def query_paddle_gpu_count() -> int:
         raise RuntimeError("PaddlePaddle GPU preflight returned an invalid count") from error
 
 
+def process_cmdline(pid_directory: Path) -> str:
+    try:
+        raw = (pid_directory / "cmdline").read_bytes()
+    except (FileNotFoundError, PermissionError, OSError):
+        return ""
+    return raw.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+
+
+def training_patterns() -> list[str]:
+    override = os.environ.get(TRAINING_PATTERN_ENV, "")
+    if override.strip():
+        return [part.strip() for part in override.split(",") if part.strip()]
+    return list(DEFAULT_TRAINING_PATTERNS)
+
+
+def proc_parent_pid(pid: int, proc_root: Path = Path("/proc")) -> int | None:
+    try:
+        stat = (proc_root / str(pid) / "stat").read_text(encoding="utf-8")
+    except (FileNotFoundError, PermissionError, OSError):
+        return None
+    fields = stat[stat.rfind(")") + 2 :].split()
+    try:
+        return int(fields[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def ancestor_pids(proc_root: Path = Path("/proc")) -> set[int]:
+    """This process and its parents: the shell that ran gpu-burn, not training."""
+    result: set[int] = set()
+    pid: int | None = os.getpid()
+    while pid is not None and pid > 1 and pid not in result:
+        result.add(pid)
+        pid = proc_parent_pid(pid, proc_root)
+    return result
+
+
+def find_training_processes(
+    patterns: list[str] | None = None, proc_root: Path = Path("/proc")
+) -> list[tuple[int, str]]:
+    """Return (pid, cmdline) of processes that look like a training job."""
+    active = training_patterns() if patterns is None else patterns
+    found: list[tuple[int, str]] = []
+    excluded = ancestor_pids(proc_root)
+    try:
+        entries = sorted(proc_root.iterdir(), key=lambda entry: entry.name)
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.name.isdigit() or int(entry.name) in excluded:
+            continue
+        cmdline = process_cmdline(entry)
+        if cmdline and any(pattern in cmdline for pattern in active):
+            found.append((int(entry.name), cmdline))
+    return found
+
+
+def ensure_training_absent(args: argparse.Namespace) -> None:
+    """Refuse to start on a node that is training, unless --force is given."""
+    if args.force:
+        return
+    found = find_training_processes()
+    if not found:
+        return
+    details = "; ".join(
+        f"pid={pid} {cmdline[:160]}" for pid, cmdline in found[:5]
+    )
+    if len(found) > 5:
+        details += f"; ... {len(found) - 5} more"
+    raise RuntimeError(
+        f"training is running on this node ({details}); refusing to start. "
+        "Set GPU_BURN_TRAINING_PATTERNS to change the detection, "
+        "or rerun with --force to start anyway"
+    )
+
+
 def validate_workload(args: argparse.Namespace) -> list[int]:
     if args.matrix_size <= 0:
         raise ValueError("--size must be greater than zero")
@@ -558,6 +739,7 @@ def reconcile_workers(
     args: argparse.Namespace,
     context,
     now: float,
+    training_active: bool = False,
 ) -> bool:
     failed = False
     for device, state in states.items():
@@ -575,12 +757,16 @@ def reconcile_workers(
             failed = True
             continue
 
-        if process is not None and memory_percent >= args.pause_percent:
-            print(
-                f"[gpu:{device}] pausing: external memory {memory_percent:.3f}% "
-                f">= pause threshold {args.pause_percent:g}%",
-                flush=True,
+        if process is not None and (
+            training_active or memory_percent >= args.pause_percent
+        ):
+            reason = (
+                "training is running"
+                if training_active
+                else f"external memory {memory_percent:.3f}% "
+                f">= pause threshold {args.pause_percent:g}%"
             )
+            print(f"[gpu:{device}] pausing: {reason}", flush=True)
             stop_worker(state)
             state.external_memory_percent = memory_percent
             state.idle_since = None
@@ -588,7 +774,7 @@ def reconcile_workers(
 
         if state.process is None:
             state.external_memory_percent = memory_percent
-            if memory_percent > args.resume_percent:
+            if training_active or memory_percent > args.resume_percent:
                 state.idle_since = None
             else:
                 if state.idle_since is None:
@@ -624,6 +810,7 @@ def command_run(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, request_stop)
     context = mp.get_context("spawn")
     try:
+        ensure_training_absent(args)
         devices = validate_workload(args)
         device_info = {
             device: info
@@ -669,6 +856,8 @@ def command_run(args: argparse.Namespace) -> int:
         print(f"Managing GPU devices {devices}; supervisor pid={os.getpid()}", flush=True)
 
         exit_code = 0
+        training_active = False
+        last_training_check = time.monotonic()
         while not stopping:
             time.sleep(args.poll_interval)
             ignored_pids = {os.getpid()} | {
@@ -678,7 +867,20 @@ def command_run(args: argparse.Namespace) -> int:
             }
             usage = query_external_percent_with_retry(device_info, ignored_pids)
             now = time.monotonic()
-            if reconcile_workers(states, usage, args, context, now):
+            # A job that starts after gpu-burn must be yielded to as well, so the
+            # training check is repeated while the supervisor runs.
+            if now - last_training_check >= TRAINING_CHECK_INTERVAL:
+                last_training_check = now
+                active = bool(find_training_processes())
+                if active != training_active:
+                    print(
+                        "[gpu-burn] training detected; pausing every device"
+                        if active
+                        else "[gpu-burn] training gone; devices resume after the idle period",
+                        flush=True,
+                    )
+                training_active = active
+            if reconcile_workers(states, usage, args, context, now, training_active):
                 exit_code = 1
             update_record(runtime_paths["record"], record, states)
         return exit_code
@@ -695,8 +897,8 @@ def command_run(args: argparse.Namespace) -> int:
         print(f"{PROGRAM_NAME} stopped", flush=True)
 
 
-def workload_command(command: str, args: argparse.Namespace) -> list[str]:
-    result = [sys.executable, "-m", "gpu_burn", command]
+def workload_arguments(args: argparse.Namespace) -> list[str]:
+    result: list[str] = []
     if args.devices is not None:
         result.extend(["--devs", args.devices])
     elif args.gpus is not None:
@@ -713,7 +915,13 @@ def workload_command(command: str, args: argparse.Namespace) -> list[str]:
             "--poll", str(args.poll_interval),
         ]
     )
+    if args.force:
+        result.append("--force")
     return result
+
+
+def workload_command(command: str, args: argparse.Namespace) -> list[str]:
+    return [sys.executable, "-m", "gpu_burn", command, *workload_arguments(args)]
 
 
 def print_start_summary(
@@ -762,19 +970,28 @@ def print_start_summary(
     print(f"  log        : {log_path}\n")
 
 
-def command_start(args: argparse.Namespace) -> int:
+def command_start(args: argparse.Namespace, announce: bool = True) -> int:
     runtime_paths = paths()
     control_lock = acquire_lock(runtime_paths["control_lock"])
     assert control_lock is not None
     try:
         record = read_record(runtime_paths["record"])
         if record is not None and instance_is_alive(record):
-            print_start_summary(record, runtime_paths["log"], "already running")
+            if announce:
+                print_start_summary(record, runtime_paths["log"], "already running")
             return 0
         remove_stale_record(runtime_paths["record"])
-        spinner = Spinner(f"Starting {PROGRAM_NAME} {__version__} in the background")
+        ensure_training_absent(args)
+        spinner = Spinner(
+            f"Starting {PROGRAM_NAME} {__version__} in the background",
+            enabled=announce,
+        )
         spinner.start()
         log_handle = runtime_paths["log"].open("a", encoding="utf-8")
+        # The supervisor is a plain local instance: the node-worker flag must not
+        # leak into it, or it would tag the log file and report itself as a node.
+        environment = dict(os.environ)
+        environment.pop(NODE_WORKER_ENV, None)
         try:
             process = subprocess.Popen(
                 workload_command("run", args),
@@ -783,6 +1000,7 @@ def command_start(args: argparse.Namespace) -> int:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
                 close_fds=True,
+                env=environment,
             )
         finally:
             log_handle.close()
@@ -792,7 +1010,8 @@ def command_start(args: argparse.Namespace) -> int:
                 record = read_record(runtime_paths["record"])
                 if record is not None and process_matches(record):
                     spinner.finish(f"{PROGRAM_NAME} is ready")
-                    print_start_summary(record, runtime_paths["log"])
+                    if announce:
+                        print_start_summary(record, runtime_paths["log"])
                     return 0
                 return_code = process.poll()
                 if return_code is not None:
@@ -868,47 +1087,93 @@ def command_stop(args: argparse.Namespace, quiet: bool = False) -> int:
         control_lock.close()
 
 
-def command_status(_args: argparse.Namespace) -> int:
+def device_tally(record: dict[str, Any]) -> tuple[int, int, int]:
+    """Return (selected, running, paused) device counts of a record."""
+    devices = record.get("devices", [])
+    running = sum(
+        1
+        for state in record.get("device_states", {}).values()
+        if state.get("state") == "running"
+    )
+    return len(devices), running, len(devices) - running
+
+
+def instance_state(record: dict[str, Any]) -> str:
+    return "running" if process_matches(record) else "degraded"
+
+
+def collect_status(record: dict[str, Any], log_path: Path) -> dict[str, Any]:
+    device_states = record.get("device_states", {})
+    _devices, managed, _paused = device_tally(record)
+    worker_pids = matching_worker_pids(record)
+    return {
+        "status": instance_state(record),
+        "pid": record["pid"],
+        "started": record["started_at"],
+        "workers": len(worker_pids),
+        "gpus": record["gpus"],
+        "managed": managed,
+        "worker_pids": worker_pids,
+        "devices": record.get("devices", []),
+        "device_states": device_states,
+        "matrix_size": record["matrix_size"],
+        "dtype": record["dtype"],
+        "utilization": record.get("utilization", 100),
+        "pause_percent": record.get("pause_percent", 0),
+        "resume_percent": record.get("resume_percent", 0),
+        "idle_minutes": record.get("idle_minutes", 0),
+        "log": str(log_path),
+    }
+
+
+def format_status(status: dict[str, Any]) -> list[str]:
+    lines = [
+        f"status: {status['status']}",
+        f"pid: {status['pid']}",
+        f"started: {status['started']}",
+        f"workers: {status['workers']}/{status['gpus']} ({status['managed']} running)",
+        "worker_pids: " + " ".join(str(pid) for pid in status["worker_pids"]),
+    ]
+    for device in status["devices"]:
+        state = status["device_states"].get(str(device), {})
+        memory = state.get("external_memory_percent")
+        suffix = "" if memory is None else f", external_memory={memory:.3f}%"
+        lines.append(f"device {device}: {state.get('state', 'unknown')}{suffix}")
+    lines.append(
+        f"workload: {status['matrix_size']}x{status['matrix_size']} "
+        f"{status['dtype']}, utilization {status['utilization']:g}%"
+    )
+    lines.append(
+        f"adaptive: pause {status['pause_percent']:g}%, "
+        f"resume {status['resume_percent']:g}%, "
+        f"idle {status['idle_minutes']:g} min"
+    )
+    lines.append(f"log: {status['log']}")
+    return lines
+
+
+def command_status(args: argparse.Namespace, announce: bool = True) -> int:
     runtime_paths = paths()
     record = read_record(runtime_paths["record"])
     if record is None or not instance_is_alive(record):
         remove_stale_record(runtime_paths["record"])
-        print(f"status: stopped\nstate: {runtime_paths['directory']}")
+        if announce:
+            print(f"status: stopped\nstate: {runtime_paths['directory']}")
         return 3
-    active_workers = matching_worker_pids(record)
-    device_states = record.get("device_states", {})
-    managed = sum(
-        1 for state in device_states.values() if state.get("state") == "running"
-    )
-    status = "running" if process_matches(record) else "degraded"
-    print(f"status: {status}")
-    print(f"pid: {record['pid']}")
-    print(f"started: {record['started_at']}")
-    print(f"workers: {len(active_workers)}/{record['gpus']} ({managed} running)")
-    print(f"worker_pids: {' '.join(str(pid) for pid in active_workers)}")
-    for device in record.get("devices", []):
-        state = device_states.get(str(device), {})
-        memory = state.get("external_memory_percent")
-        suffix = "" if memory is None else f", external_memory={memory:.3f}%"
-        print(f"device {device}: {state.get('state', 'unknown')}{suffix}")
-    print(
-        f"workload: {record['matrix_size']}x{record['matrix_size']} {record['dtype']}, "
-        f"utilization {record.get('utilization', 100):g}%"
-    )
-    print(
-        f"adaptive: pause {record.get('pause_percent', 0):g}%, "
-        f"resume {record.get('resume_percent', 0):g}%, "
-        f"idle {record.get('idle_minutes', 0):g} min"
-    )
-    print(f"log: {runtime_paths['log']}")
+    if announce:
+        for line in format_status(collect_status(record, runtime_paths["log"])):
+            print(line)
     return 0
 
 
-def command_logs(args: argparse.Namespace) -> int:
+def command_logs(args: argparse.Namespace, announce: bool = True) -> int:
     log_path = paths()["log"]
     if not log_path.exists():
-        print(f"no log file: {log_path}", file=sys.stderr)
+        if announce:
+            print(f"no log file: {log_path}", file=sys.stderr)
         return 1
+    if announce:
+        print(f"===== {PROGRAM_NAME} log {log_path} =====", flush=True)
     command = ["tail", "-n", str(args.lines)]
     if args.follow:
         command.append("-f")
@@ -919,14 +1184,350 @@ def command_logs(args: argparse.Namespace) -> int:
         return 130
 
 
-def command_restart(args: argparse.Namespace) -> int:
+def command_restart(args: argparse.Namespace, announce: bool = True) -> int:
     stop_args = argparse.Namespace(timeout=args.timeout, force=args.force)
     if command_stop(stop_args, quiet=True) != 0:
         return 1
-    return command_start(args)
+    return command_start(args, announce=announce)
 
 
-def add_workload_arguments(parser: argparse.ArgumentParser) -> None:
+def cluster_worker_arguments(action: str, args: argparse.Namespace) -> list[str]:
+    if action in {"run", "start", "restart"}:
+        result = workload_arguments(args)
+        if action in {"start", "restart"}:
+            result.extend(["--start-wait", str(args.start_timeout)])
+        if action == "restart":
+            result.extend(["-T", str(args.timeout)])
+        return result
+    if action == "stop":
+        result = ["-T", str(args.timeout)]
+        if args.force:
+            result.append("-f")
+        return result
+    if action == "logs":
+        result = ["-n", str(args.lines)]
+        if args.follow:
+            result.append("-f")
+        return result
+    return []
+
+
+def forwarded_environment_names() -> list[str]:
+    """Env names the launcher passes to every node.
+
+    PATH and PYTHONPATH keep the same interpreter and source tree on every node;
+    GPU_BURN_* carries the per-job overrides; the endpoint list and POD_INDEX let
+    a node resolve its own rank the way the job launcher numbered it.
+    GPU_BURN_NODE_WORKER is always forwarded because it is what turns the remote
+    process into a node worker.
+    """
+    names = [NODE_WORKER_ENV]
+    names.extend(name for name in ("PATH", "PYTHONPATH") if name in os.environ)
+    names.extend(name for name in ENDPOINT_VARIABLES if name in os.environ)
+    names.extend(name for name in ("POD_INDEX",) if name in os.environ)
+    names.extend(sorted(name for name in os.environ if name.startswith("GPU_BURN_")))
+    return names
+
+
+def mpirun_executable() -> str:
+    return os.environ.get("GPU_BURN_MPIRUN", DEFAULT_MPIRUN)
+
+
+def default_mpirun_arguments(mpirun: str) -> list[str]:
+    """Pin one process per node, so a node with several slots still runs once.
+
+    Open MPI is the only launcher that understands --map-by; other launchers get
+    no extra arguments. GPU_BURN_MPIRUN_ARGS replaces this default.
+    """
+    override = os.environ.get("GPU_BURN_MPIRUN_ARGS")
+    if override is not None:
+        return shlex.split(override)
+    version = command_output([mpirun, "--version"], timeout=10).lower()
+    if "open mpi" in version or "openrte" in version or "open-rte" in version:
+        return ["--map-by", "ppr:1:node"]
+    return []
+
+
+def cluster_command(mpirun: str, action: str, args: argparse.Namespace) -> list[str]:
+    command = [mpirun]
+    for name in forwarded_environment_names():
+        command.extend(["-x", name])
+    command.extend(default_mpirun_arguments(mpirun))
+    command.append(sys.executable)
+    command.extend(["-m", "gpu_burn", action])
+    command.extend(cluster_worker_arguments(action, args))
+    return command
+
+
+def strip_mpi_tag(line: str) -> str:
+    """Drop the 'Mon Nov 30 16:50:08 2026[1,0]<stdout>:' prefix mpirun adds."""
+    return MPI_OUTPUT_TAG.sub("", line, count=1)
+
+
+def parse_node_line(line: str) -> dict[str, str] | None:
+    marker = f"{NODE_LINE_PREFIX} "
+    position = line.find(marker)
+    if position < 0:
+        return None
+    fields: dict[str, str] = {}
+    for token in line[position + len(marker) :].split():
+        key, separator, value = token.partition("=")
+        if separator:
+            fields[key] = value
+    return fields
+
+
+def node_line_fields(action: str, return_code: int, **fields: Any) -> str:
+    identity = node_identity()
+    parts = [
+        NODE_LINE_PREFIX,
+        f"rank={identity.rank}",
+        f"ip={identity.ip}",
+        f"action={action}",
+        f"rc={return_code}",
+    ]
+    parts.extend(f"{key}={value}" for key, value in fields.items() if value is not None)
+    return " ".join(parts)
+
+
+def prefix_line(tag: str, line: str) -> str:
+    return f"{tag} | {line}"
+
+
+class OutputPrefixer:
+    """Tag every output line with the node, worker processes included.
+
+    The descriptors are redirected into a pipe, so output written by child
+    processes is tagged too; a pump thread copies it to the real descriptors.
+    """
+
+    def __init__(self, tag: str) -> None:
+        self.tag = tag
+        self.saved: list[tuple[int, int]] = []
+        self.pumps: list[threading.Thread] = []
+
+    def start(self) -> None:
+        for descriptor in (1, 2):
+            read_fd, write_fd = os.pipe()
+            saved_fd = os.dup(descriptor)
+            self.saved.append((descriptor, saved_fd))
+            os.dup2(write_fd, descriptor)
+            os.close(write_fd)
+            thread = threading.Thread(
+                target=self._pump, args=(read_fd, saved_fd), daemon=True
+            )
+            thread.start()
+            self.pumps.append(thread)
+
+    def stop(self) -> None:
+        # Python-level buffers must reach the pipe before the descriptors go back.
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except (OSError, ValueError):
+                pass
+        # Restoring the descriptors closes the pipe write end, so the pumps see
+        # EOF; they are joined before their target descriptors are closed.
+        for descriptor, saved in self.saved:
+            os.dup2(saved, descriptor)
+        for thread in self.pumps:
+            thread.join()
+        for _descriptor, saved in self.saved:
+            os.close(saved)
+        self.saved.clear()
+        self.pumps.clear()
+
+    def _pump(self, read_fd: int, target_fd: int) -> None:
+        with os.fdopen(read_fd, "r", errors="replace") as reader:
+            for line in reader:
+                data = prefix_line(self.tag, line).encode("utf-8", "replace")
+                while data:
+                    written = os.write(target_fd, data)
+                    data = data[written:]
+
+
+def node_start_fields() -> dict[str, Any]:
+    runtime_paths = paths()
+    record = read_record(runtime_paths["record"])
+    if record is None:
+        return {"state": "failed", "log": runtime_paths["log"]}
+    devices, running, paused = device_tally(record)
+    return {
+        "state": instance_state(record),
+        "devices": devices,
+        "running": running,
+        "paused": paused,
+        "pid": record.get("pid"),
+        "log": runtime_paths["log"],
+    }
+
+
+def node_status_fields() -> dict[str, Any]:
+    runtime_paths = paths()
+    record = read_record(runtime_paths["record"])
+    if record is None or not instance_is_alive(record):
+        return {"state": "stopped"}
+    status = collect_status(record, runtime_paths["log"])
+    devices, running, _paused = device_tally(record)
+    return {
+        "state": status["status"],
+        "devices": devices,
+        "running": running,
+        "workers": f"{status['workers']}/{status['gpus']}",
+        "pid": status["pid"],
+        "log": status["log"],
+    }
+
+
+def node_worker_main(args: argparse.Namespace) -> int:
+    """Run one action on this node only and report it as a single tagged line."""
+    identity = node_identity()
+    action = args.command
+    prefixer = OutputPrefixer(identity.tag)
+    return_code = 1
+    fields: dict[str, Any] = {"state": "failed"}
+    try:
+        prefixer.start()
+        try:
+            if action in {"start", "restart"}:
+                return_code = (
+                    command_start(args, announce=False)
+                    if action == "start"
+                    else command_restart(args, announce=False)
+                )
+                fields = node_start_fields()
+            elif action == "stop":
+                return_code = command_stop(args, quiet=True)
+                fields = {"state": "stopped" if return_code == 0 else "failed"}
+            elif action == "status":
+                return_code = command_status(args, announce=False)
+                fields = node_status_fields()
+            elif action == "logs":
+                return_code = command_logs(args)
+                fields = {"log": paths()["log"]}
+            else:
+                return_code = command_run(args)
+                fields = {}
+            print(node_line_fields(action, return_code, **fields), flush=True)
+        finally:
+            prefixer.stop()
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"{PROGRAM_NAME}: {error}", file=sys.stderr)
+        return_code = 1
+        fields = {"state": "failed"}
+        print(node_line_fields(action, return_code, **fields), flush=True)
+    return return_code
+
+
+def print_cluster_summary(
+    action: str, entries: list[dict[str, str]], unparsed: list[str]
+) -> None:
+    ordered = sorted(entries, key=lambda entry: int(entry.get("rank", 0)))
+    print(f"\n{PROGRAM_NAME} {__version__} cluster {action}: {len(ordered)} node(s)")
+    for entry in ordered:
+        fields = " ".join(
+            f"{key}={value}"
+            for key, value in entry.items()
+            if key not in {"rank", "ip", "action"}
+        )
+        print(f"  rank={entry.get('rank', '?')} ip={entry.get('ip', '?')} {fields}")
+    if unparsed:
+        print("  unparsed output:")
+        for line in unparsed:
+            print(f"    {line}")
+
+
+def cluster_return_code(action: str, entries: list[dict[str, str]]) -> int:
+    if not entries:
+        return 1
+    codes = [int(entry.get("rc", 1)) for entry in entries]
+    if action == "status":
+        states = [entry.get("state") for entry in entries]
+        if all(state == "running" for state in states):
+            return 0
+        if all(state == "stopped" for state in states):
+            return 3
+        return 1
+    return 0 if all(code == 0 for code in codes) else 1
+
+
+def run_cluster(action: str, args: argparse.Namespace, stream: bool = False) -> int:
+    """Fan one action out to every node of this job through mpirun."""
+    if any(os.environ.get(name) for name in MPI_RANK_VARIABLES):
+        print(
+            f"{PROGRAM_NAME}: --cluster is already running inside an MPI job; "
+            "run it from the launcher node instead",
+            file=sys.stderr,
+        )
+        return 1
+    mpirun = mpirun_executable()
+    if shutil.which(mpirun) is None and not os.access(mpirun, os.X_OK):
+        print(
+            f"{PROGRAM_NAME}: mpirun not found: {mpirun} (set GPU_BURN_MPIRUN)",
+            file=sys.stderr,
+        )
+        return 1
+    command = cluster_command(mpirun, action, args)
+    environment = dict(os.environ)
+    environment[NODE_WORKER_ENV] = "1"
+    entries: list[dict[str, str]] = []
+    unparsed: list[str] = []
+
+    def record_line(line: str) -> None:
+        entry = parse_node_line(line)
+        if entry is None:
+            unparsed.append(line.rstrip())
+        else:
+            entries.append(entry)
+
+    if stream:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=environment,
+        )
+        assert process.stdout is not None
+        try:
+            for line in process.stdout:
+                cleaned = strip_mpi_tag(line)
+                sys.stdout.write(cleaned)
+                sys.stdout.flush()
+                record_line(cleaned)
+        except KeyboardInterrupt:
+            process.send_signal(signal.SIGINT)
+            process.wait()
+            raise
+        return_code = process.wait()
+    else:
+        result = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            check=False,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+        for line in result.stdout.splitlines():
+            record_line(strip_mpi_tag(line))
+        if result.stderr.strip():
+            unparsed.extend(result.stderr.strip().splitlines())
+        return_code = result.returncode
+
+    if not entries:
+        print(f"{PROGRAM_NAME}: no node reported back (mpirun exit {return_code})", file=sys.stderr)
+        print_cluster_summary(action, entries, unparsed)
+        return 1
+    cluster_rc = cluster_return_code(action, entries)
+    print_cluster_summary(action, entries, unparsed if cluster_rc else [])
+    return cluster_rc
+
+
+def add_workload_arguments(
+    parser: argparse.ArgumentParser, include_force: bool = True
+) -> None:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("-g", "--gpus", type=int, default=None, help="GPU count (default: all)")
     group.add_argument(
@@ -956,6 +1557,18 @@ def add_workload_arguments(parser: argparse.ArgumentParser) -> None:
         "-p", "--poll", dest="poll_interval", type=float, default=DEFAULT_POLL_INTERVAL,
         metavar="SECONDS", help=f"GPU memory polling interval (default: {DEFAULT_POLL_INTERVAL:g})",
     )
+    if include_force:
+        parser.add_argument(
+            "-f", "--force", action="store_true",
+            help="start even when a training job is running on this node",
+        )
+
+
+def add_cluster_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--cluster", action="store_true",
+        help="run on every node of this MPI job through mpirun",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -964,23 +1577,29 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
     run_parser = subparsers.add_parser("run", help="run in the foreground")
     add_workload_arguments(run_parser)
+    add_cluster_argument(run_parser)
     run_parser.set_defaults(handler=command_run)
     start_parser = subparsers.add_parser("start", help="start in the background")
     add_workload_arguments(start_parser)
+    add_cluster_argument(start_parser)
     start_parser.add_argument("--start-wait", dest="start_timeout", type=float, default=30.0)
     start_parser.set_defaults(handler=command_start)
     stop_parser = subparsers.add_parser("stop", help="stop this user's instance")
     stop_parser.add_argument("-T", "--wait", dest="timeout", type=float, default=DEFAULT_STOP_TIMEOUT)
     stop_parser.add_argument("-f", "--force", action="store_true")
+    add_cluster_argument(stop_parser)
     stop_parser.set_defaults(handler=command_stop)
     status_parser = subparsers.add_parser("status", help="show instance status")
+    add_cluster_argument(status_parser)
     status_parser.set_defaults(handler=command_status)
     logs_parser = subparsers.add_parser("logs", help="show this user's log")
     logs_parser.add_argument("-n", "--lines", type=int, default=20)
     logs_parser.add_argument("-f", "--follow", action="store_true")
+    add_cluster_argument(logs_parser)
     logs_parser.set_defaults(handler=command_logs)
     restart_parser = subparsers.add_parser("restart", help="stop and start an instance")
-    add_workload_arguments(restart_parser)
+    add_workload_arguments(restart_parser, include_force=False)
+    add_cluster_argument(restart_parser)
     restart_parser.add_argument("--start-wait", dest="start_timeout", type=float, default=30.0)
     restart_parser.add_argument("-T", "--wait", dest="timeout", type=float, default=DEFAULT_STOP_TIMEOUT)
     restart_parser.add_argument("-f", "--force", action="store_true")
@@ -992,7 +1611,18 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     try:
+        if os.environ.get(NODE_WORKER_ENV) == "1":
+            node_worker_main(args)
+            # The per-node return code travels in the tagged line: mpirun aborts
+            # every rank as soon as one of them exits non-zero.
+            return 0
+        if getattr(args, "cluster", False):
+            return run_cluster(
+                args.command, args, stream=args.command in {"run", "logs"}
+            )
         return args.handler(args)
+    except KeyboardInterrupt:
+        return 130
     except (OSError, RuntimeError, ValueError) as error:
         print(f"{PROGRAM_NAME}: {error}", file=sys.stderr)
         return 1

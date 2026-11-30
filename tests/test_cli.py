@@ -1,5 +1,7 @@
 import math
 import io
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -97,7 +99,7 @@ def test_background_command_uses_installed_module_and_preserves_arguments():
 
 def test_version_has_single_source():
     assert cli.build_parser().parse_args(["status"]).command == "status"
-    assert __version__ == "2.2.1"
+    assert __version__ == "2.3.0"
 
 
 def test_start_summary_shows_devices_workload_and_adaptive_policy(capsys, tmp_path):
@@ -121,7 +123,7 @@ def test_start_summary_shows_devices_workload_and_adaptive_policy(capsys, tmp_pa
     cli.print_start_summary(record, tmp_path / "gpu-burn.log")
 
     output = capsys.readouterr().out
-    assert "gpu-burn 2.2.1 started" in output
+    assert "gpu-burn 2.3.0 started" in output
     assert "2 selected, 1 running, 1 paused" in output
     assert "gpu:0" in output and "running (pid 100)" in output
     assert "gpu:2" in output and "external memory 6.250%" in output
@@ -282,3 +284,212 @@ def test_project_declares_gpu_paddle_dependency():
     content = pyproject.read_text(encoding="utf-8")
     assert '"paddlepaddle-gpu>=2.6.2,<4.0.0"' in content
     assert 'version = {attr = "gpu_burn.__version__"}' in content
+
+
+def test_node_identity_ranks_by_endpoint_position(monkeypatch):
+    monkeypatch.setenv("PADDLE_TRAINERS", "10.0.0.2:8080,10.0.0.1:8080")
+    monkeypatch.delenv("PADDLE_TRAINER_ENDPOINTS", raising=False)
+    monkeypatch.setenv("OMPI_COMM_WORLD_RANK", "1")
+    monkeypatch.setattr(cli, "local_ip_addresses", lambda: ["10.0.0.1"])
+    identity = cli.node_identity()
+    assert (identity.rank, identity.ip) == (1, "10.0.0.1")
+
+
+def test_node_identity_falls_back_to_mpi_rank(monkeypatch):
+    monkeypatch.delenv("PADDLE_TRAINERS", raising=False)
+    monkeypatch.setenv("OMPI_COMM_WORLD_RANK", "3")
+    monkeypatch.setattr(cli, "local_ip_addresses", lambda: ["192.168.1.5"])
+    identity = cli.node_identity()
+    assert (identity.rank, identity.ip) == (3, "192.168.1.5")
+    assert identity.tag == "rank=3 ip=192.168.1.5"
+
+
+def test_endpoint_list_uses_first_populated_variable(monkeypatch):
+    monkeypatch.setenv("PADDLE_TRAINERS", "10.0.0.1:80,10.0.0.2:80,10.0.0.1:81")
+    monkeypatch.delenv("GPUTRAINER_ENDPOINTS", raising=False)
+    monkeypatch.delenv("PADDLE_TRAINER_ENDPOINTS", raising=False)
+    monkeypatch.delenv("TRAINER_INSTANCES", raising=False)
+    assert cli.endpoint_ip_list() == ["10.0.0.1", "10.0.0.2"]
+
+
+def test_node_line_is_parseable(monkeypatch):
+    monkeypatch.setattr(cli, "node_identity", lambda: cli.NodeIdentity(0, "10.0.0.1"))
+    line = cli.node_line_fields("start", 0, state="running", devices=4, pid=None)
+    assert line.startswith("GPU_BURN_NODE rank=0 ip=10.0.0.1 action=start rc=0")
+    assert "pid=" not in line
+    fields = cli.parse_node_line(line)
+    assert fields["state"] == "running" and fields["devices"] == "4"
+    assert cli.parse_node_line("unrelated output") is None
+
+
+def test_cluster_command_fans_out_one_worker_per_node(monkeypatch):
+    monkeypatch.setenv("PATH", "/usr/bin")
+    monkeypatch.setenv("GPU_BURN_STATE_DIR", "/tmp/state")
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    args = cli.build_parser().parse_args(["start", "--cluster", "-d", "0,1", "-u", "40"])
+    command = cli.cluster_command("mpirun", "start", args)
+    assert command[0] == "mpirun"
+    forwarded = [command[i + 1] for i, part in enumerate(command) if part == "-x"]
+    assert forwarded[0] == "GPU_BURN_NODE_WORKER"
+    assert "PATH" in forwarded
+    assert "GPU_BURN_STATE_DIR" in command
+    assert command[command.index("-m") + 2] == "start"
+    assert command[command.index("--start-wait") + 1] == "30.0"
+    assert command[command.index("--devs") + 1] == "0,1"
+    assert command[command.index("--util") + 1] == "40.0"
+    assert "--cluster" not in command
+
+
+def test_cluster_worker_arguments_cover_every_action():
+    parser = cli.build_parser()
+    stop = parser.parse_args(["stop", "--cluster", "-T", "5", "-f"])
+    assert cli.cluster_worker_arguments("stop", stop) == ["-T", "5.0", "-f"]
+    logs = parser.parse_args(["logs", "--cluster", "-n", "7"])
+    assert cli.cluster_worker_arguments("logs", logs) == ["-n", "7"]
+    status = parser.parse_args(["status", "--cluster"])
+    assert cli.cluster_worker_arguments("status", status) == []
+
+
+def test_cluster_return_code_follows_node_states():
+    running = [{"rc": "0", "state": "running"}]
+    stopped = [{"rc": "3", "state": "stopped"}]
+    failed = [{"rc": "1", "state": "failed"}]
+    assert cli.cluster_return_code("start", running) == 0
+    assert cli.cluster_return_code("start", failed) == 1
+    assert cli.cluster_return_code("status", running) == 0
+    assert cli.cluster_return_code("status", stopped) == 3
+    assert cli.cluster_return_code("status", running + stopped) == 1
+    assert cli.cluster_return_code("start", []) == 1
+
+
+def test_output_prefixer_tags_child_process_output(tmp_path):
+    target = tmp_path / "out.txt"
+    with target.open("w") as handle:
+        saved = os.dup(1)
+        try:
+            os.dup2(handle.fileno(), 1)
+            prefixer = cli.OutputPrefixer("rank=1 ip=10.0.0.2")
+            prefixer.start()
+            try:
+                for message in ("first", "second"):
+                    cli.subprocess.run(
+                        [sys.executable, "-c", f"print('{message}')"], check=False
+                    )
+            finally:
+                prefixer.stop()
+        finally:
+            os.dup2(saved, 1)
+            os.close(saved)
+    assert target.read_text() == "rank=1 ip=10.0.0.2 | first\nrank=1 ip=10.0.0.2 | second\n"
+
+
+def test_cluster_status_reports_stopped_nodes(monkeypatch, tmp_path):
+    record = tmp_path / "instance.json"
+    record.write_text(
+        '{"pid": 99999999, "uid": 0, "proc_start_time": 1, "gpus": 4, "devices": [0],'
+        ' "matrix_size": 16384, "dtype": "float16", "started_at": "now", "workers": [],'
+        ' "device_states": {"0": {"state": "paused", "external_memory_percent": 6.0}}}'
+    )
+    monkeypatch.setenv("GPU_BURN_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(cli, "instance_is_alive", lambda _record: False)
+    assert cli.node_status_fields()["state"] == "stopped"
+    monkeypatch.setattr(cli, "instance_is_alive", lambda _record: True)
+    monkeypatch.setattr(cli, "process_matches", lambda _record: True)
+    fields = cli.node_status_fields()
+    assert fields["state"] == "running" and fields["running"] == 0
+
+
+def test_find_training_processes_matches_known_training_commands(tmp_path):
+    for pid, cmdline in (
+        (100, b"python\x20ernie5/pretrain.py\x20-cfg.yaml\x00"),
+        (101, b"python\x20-m\x20paddle.distributed.launch\x20--nproc\x00"),
+        (102, b"python\x20-m\x20gpu_burn\x20run\x00"),
+    ):
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / "cmdline").write_bytes(cmdline)
+    found = cli.find_training_processes(proc_root=tmp_path)
+    assert [pid for pid, _cmdline in found] == [100, 101]
+
+
+def test_training_patterns_default_to_the_reference_script(monkeypatch):
+    monkeypatch.delenv("GPU_BURN_TRAINING_PATTERNS", raising=False)
+    assert cli.training_patterns() == [
+        "ernie5/pretrain.py",
+        "paddle.distributed.launch",
+    ]
+    monkeypatch.setenv("GPU_BURN_TRAINING_PATTERNS", "my_train.py, other.py")
+    assert cli.training_patterns() == ["my_train.py", "other.py"]
+
+
+def test_start_refuses_to_run_next_to_training(monkeypatch):
+    monkeypatch.setattr(
+        cli, "find_training_processes", lambda *args, **kwargs: [(123, "python pretrain.py")]
+    )
+    with pytest.raises(RuntimeError, match="training is running"):
+        cli.ensure_training_absent(cli.build_parser().parse_args(["start"]))
+    cli.ensure_training_absent(cli.build_parser().parse_args(["start", "--force"]))
+
+
+def test_start_proceeds_when_no_training_is_found(monkeypatch):
+    monkeypatch.setattr(cli, "find_training_processes", lambda *args, **kwargs: [])
+    cli.ensure_training_absent(cli.build_parser().parse_args(["run"]))
+
+
+def test_force_is_forwarded_to_the_supervisor():
+    args = cli.build_parser().parse_args(["start", "--force"])
+    assert "--force" in cli.workload_command("run", args)
+    args = cli.build_parser().parse_args(["start"])
+    assert "--force" not in cli.workload_command("run", args)
+
+
+def test_training_scan_skips_the_shell_that_ran_gpu_burn(tmp_path):
+    own = os.getpid()
+    (tmp_path / str(own)).mkdir()
+    (tmp_path / str(own) / "cmdline").write_bytes(b"zsh\x20-c\x20gpu-burn\x20start\x00")
+    (tmp_path / "200").mkdir()
+    (tmp_path / "200" / "cmdline").write_bytes(b"python\x20ernie5/pretrain.py\x00")
+    found = cli.find_training_processes(proc_root=tmp_path)
+    assert [pid for pid, _cmdline in found] == [200]
+
+
+def test_ancestor_pids_stops_at_init(tmp_path):
+    assert os.getpid() in cli.ancestor_pids(tmp_path)
+
+
+def test_default_mpirun_arguments_pin_one_process_per_node(monkeypatch):
+    monkeypatch.delenv("GPU_BURN_MPIRUN_ARGS", raising=False)
+    monkeypatch.setattr(cli, "command_output", lambda *a, **k: "mpirun (OpenRTE) 4.1.5")
+    assert cli.default_mpirun_arguments("mpirun") == ["--map-by", "ppr:1:node"]
+    monkeypatch.setattr(cli, "command_output", lambda *a, **k: "mpiexec (MPICH) 4.0")
+    assert cli.default_mpirun_arguments("mpirun") == []
+    monkeypatch.setenv("GPU_BURN_MPIRUN_ARGS", "--hostfile /etc/hosts")
+    assert cli.default_mpirun_arguments("mpirun") == ["--hostfile", "/etc/hosts"]
+
+
+def test_cluster_command_forwards_the_job_endpoint_list(monkeypatch):
+    monkeypatch.setenv("PADDLE_TRAINERS", "10.0.0.1:80,10.0.0.2:80")
+    monkeypatch.setenv("POD_INDEX", "1")
+    forwarded = cli.forwarded_environment_names()
+    assert "PADDLE_TRAINERS" in forwarded and "POD_INDEX" in forwarded
+    monkeypatch.delenv("PADDLE_TRAINERS")
+    monkeypatch.delenv("POD_INDEX")
+    assert "PADDLE_TRAINERS" not in cli.forwarded_environment_names()
+
+
+def test_training_pauses_devices_and_blocks_restart():
+    context = FakeContext()
+    args = workload_args("-P", "5", "-R", "2", "-i", "0.1")
+    states = {0: cli.WorkerState(0), 1: cli.WorkerState(1)}
+    cli.start_worker(states[0], args, context)
+    cli.start_worker(states[1], args, context)
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(cli, "stop_worker", lambda state, timeout=15: setattr(state, "process", None))
+    try:
+        cli.reconcile_workers(states, {0: 0, 1: 0}, args, context, now=100, training_active=True)
+        assert states[0].process is None and states[1].process is None
+        cli.reconcile_workers(states, {0: 0, 1: 0}, args, context, now=200, training_active=True)
+        assert states[0].idle_since is None
+        cli.reconcile_workers(states, {0: 0, 1: 0}, args, context, now=300)
+        assert states[0].idle_since == 300
+    finally:
+        monkeypatch.undo()
