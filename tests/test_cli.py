@@ -493,3 +493,35 @@ def test_training_pauses_devices_and_blocks_restart():
         assert states[0].idle_since == 300
     finally:
         monkeypatch.undo()
+
+
+def test_node_summary_reports_rank_and_job_size(monkeypatch):
+    monkeypatch.setattr(cli, "node_identity", lambda: cli.NodeIdentity(1, "10.0.0.9"))
+    monkeypatch.setattr(cli, "endpoint_ip_list", lambda: ["10.0.0.8", "10.0.0.9"])
+    assert cli.node_summary() == "rank=1 ip=10.0.0.9 (2 nodes in this job)"
+    assert cli.cluster_hint() == "2 nodes in this job; 'gpu-burn status --cluster' shows all"
+    monkeypatch.setattr(cli, "endpoint_ip_list", lambda: ["10.0.0.9"])
+    assert cli.node_summary() == "rank=1 ip=10.0.0.9"
+    assert cli.cluster_hint() is None
+
+
+def test_start_summary_shows_the_node_and_the_cluster_hint(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(cli, "node_identity", lambda: cli.NodeIdentity(0, "10.0.0.8"))
+    monkeypatch.setattr(cli, "endpoint_ip_list", lambda: ["10.0.0.8", "10.0.0.9"])
+    record = {
+        "pid": 42,
+        "devices": [0],
+        "workers": [{"device": 0, "pid": 100}],
+        "device_states": {"0": {"state": "running", "external_memory_percent": None}},
+        "matrix_size": 16384,
+        "dtype": "float16",
+        "utilization": 100,
+        "pause_percent": 5,
+        "resume_percent": 2,
+        "idle_minutes": 5,
+        "poll_interval": 1,
+    }
+    cli.print_start_summary(record, tmp_path / "gpu-burn.log", "already running")
+    output = capsys.readouterr().out
+    assert "node       : rank=0 ip=10.0.0.8 (2 nodes in this job)" in output
+    assert "cluster    : 2 nodes in this job" in output

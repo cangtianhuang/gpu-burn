@@ -924,6 +924,23 @@ def workload_command(command: str, args: argparse.Namespace) -> list[str]:
     return [sys.executable, "-m", "gpu_burn", command, *workload_arguments(args)]
 
 
+def node_summary() -> str:
+    """This node's rank and ip, plus how many nodes the job has."""
+    identity = node_identity()
+    nodes = len(endpoint_ip_list())
+    if nodes > 1:
+        return f"{identity.tag} ({nodes} nodes in this job)"
+    return identity.tag
+
+
+def cluster_hint(command: str = "status") -> str | None:
+    """Hint at --cluster when this job has more than one node."""
+    nodes = len(endpoint_ip_list())
+    if nodes < 2:
+        return None
+    return f"{nodes} nodes in this job; 'gpu-burn {command} --cluster' shows all"
+
+
 def print_start_summary(
     record: dict[str, Any], log_path: Path, status: str = "started"
 ) -> None:
@@ -942,6 +959,7 @@ def print_start_summary(
     paused = len(devices) - running
 
     print(f"\n{PROGRAM_NAME} {__version__} {status}")
+    print(f"  node       : {node_summary()}")
     print(f"  supervisor : pid {record['pid']}")
     print(
         f"  devices    : {len(devices)} selected, {running} running, {paused} paused"
@@ -967,7 +985,11 @@ def print_start_summary(
         f"idle {record.get('idle_minutes', 0):g} min, "
         f"poll {record.get('poll_interval', 0):g}s"
     )
-    print(f"  log        : {log_path}\n")
+    print(f"  log        : {log_path}")
+    hint = cluster_hint("status")
+    if hint:
+        print(f"  cluster    : {hint}")
+    print()
 
 
 def command_start(args: argparse.Namespace, announce: bool = True) -> int:
@@ -1129,6 +1151,7 @@ def collect_status(record: dict[str, Any], log_path: Path) -> dict[str, Any]:
 def format_status(status: dict[str, Any]) -> list[str]:
     lines = [
         f"status: {status['status']}",
+        f"node: {node_summary()}",
         f"pid: {status['pid']}",
         f"started: {status['started']}",
         f"workers: {status['workers']}/{status['gpus']} ({status['managed']} running)",
@@ -1149,6 +1172,9 @@ def format_status(status: dict[str, Any]) -> list[str]:
         f"idle {status['idle_minutes']:g} min"
     )
     lines.append(f"log: {status['log']}")
+    hint = cluster_hint("status")
+    if hint:
+        lines.append(f"cluster: {hint}")
     return lines
 
 
